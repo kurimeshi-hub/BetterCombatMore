@@ -566,8 +566,6 @@ public final class bcmorenetworking {
         player.setDeltaMovement(pv.x, PARRY_BOUNCE, pv.z);
         player.hurtMarked = true;
     }
-
-    /** 中心から球状に均等な方向へ放射する(count=0 の sendParticles は 方向×speed で飛ぶ) */
     private static void spawnRadialSparks(ServerLevel level, double x, double y, double z, int amount, double speed) {
         double golden = Math.PI * (3.0 - Math.sqrt(5.0));
         for (int i = 0; i < amount; i++) {
