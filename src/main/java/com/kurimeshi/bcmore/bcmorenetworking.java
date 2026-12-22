@@ -3,6 +3,14 @@ package com.kurimeshi.bcmore;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.core.particles.DustParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
+import com.mojang.logging.LogUtils;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.damagesource.DamageType;
+import net.minecraft.world.item.Item;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.codec.ByteBufCodecs;
@@ -31,6 +39,8 @@ import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 
+import org.slf4j.Logger;
+
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -45,6 +55,19 @@ public final class bcmorenetworking {
     private static final float COUNTER_MULTIPLIER = 1.5f;  // カウンターのダメージ倍率
     private static final float PARRY_DAMAGE_MIN = 2.0f;    // パリィ反撃ダメージの最小値(倍率・上限は属性)
 
+    private static final Logger LOGGER = LogUtils.getLogger();
+
+    // ---- パリィできないものの指定(データパックのタグ) ----
+    // 攻撃してきた相手がこのアイテムをメインハンドに持っていると、パリィできない(回避の無敵は効く)
+    public static final TagKey<Item> NOT_PARRYABLE_ITEM = TagKey.create(Registries.ITEM,
+            Identifier.fromNamespaceAndPath(bcmore.MODID, "not_parryable_item"));
+    // これをメインハンドに持っているプレイヤーは、パリィできない
+    public static final TagKey<Item> PARRY_DISABLED_ITEM = TagKey.create(Registries.ITEM,
+            Identifier.fromNamespaceAndPath(bcmore.MODID, "parry_disabled_item"));
+    // このダメージタイプはパリィできない
+    public static final TagKey<DamageType> NOT_PARRYABLE_DAMAGETYPE = TagKey.create(Registries.DAMAGE_TYPE,
+            Identifier.fromNamespaceAndPath(bcmore.MODID, "not_parryable_damagetype"));
+
     // 反撃ダメージ自身が、パリィ判定やカウンター判定を再び起動しないようにする
     private static boolean parryDamaging = false;
 
@@ -55,8 +78,6 @@ public final class bcmorenetworking {
     private static final double AIR_ROLL_DISTANCE_MULT = 0.15;  // 空中ロールの移動距離(15%)
     private static final double TUMBLE_MIN_FALL = 3.0;          // 受け身が働く最低落下距離
 
-    // 火花が出る条件: 剣・ツールで、耐久が石以上(石=131)。金は例外で対象。木=59 は対象外
-    private static final int SPARK_MIN_DURABILITY = 131;
 
     // 空中ロールの方向(受け身の自動ロール用)
     private static final Map<UUID, Vec3> AIR_ROLL_DIR = new HashMap<>();
@@ -152,6 +173,8 @@ public final class bcmorenetworking {
             reg.playToServer(parryc2s.TYPE, parryc2s.CODEC, (payload, ctx) -> ctx.enqueueWork(() -> {
                 if (!(ctx.player() instanceof ServerPlayer player)) return;
                 if (!bcmoreconfig.ENABLE_PARRY.get()) return;
+                if (player.getMainHandItem().is(PARRY_DISABLED_ITEM)
+                        || bcmoreconfig.matchesItem(player.getMainHandItem(), bcmoreconfig.PARRY_DISABLED_ITEMS.get())) return;
                 int charges = refreshParryCharges(player);
                 if (charges <= 0) return;
                 if (!combatstate.tryStartParry(player.getUUID(), 0L)) return;   // クールダウンは回数側で管理
@@ -378,12 +401,46 @@ public final class bcmorenetworking {
             return;
         }
 
+        boolean parryable = isParryable(source);
+        if (bcmoreconfig.DEBUG_PARRY.get()) logParryCheck(source, parryable);
+        if (!parryable) return;   // タグ・config でパリィ不可に指定されている
+
         long windowMs = (long) (player.getAttributeValue(bcmoreattributes.PARRY_WINDOW) * 1000);
         if (combatstate.isInParryWindow(player.getUUID(), windowMs)) {
             combatstate.consumeParry(player.getUUID());
             onParrySuccess(player, source.getEntity(), event.getAmount());
             event.setCanceled(true);
         }
+    }
+
+    /** config の debugParry が true のときだけ、パリィ判定の中身を latest.log に出す */
+    private static void logParryCheck(DamageSource source, boolean parryable) {
+        Entity attacker = source.getEntity();
+        ItemStack held = attacker instanceof LivingEntity le ? le.getMainHandItem() : ItemStack.EMPTY;
+        LOGGER.info("[bcmore] parry check: attacker={}, heldItem={}, damageType={}, parryable={}",
+                attacker == null ? "none" : BuiltInRegistries.ENTITY_TYPE.getKey(attacker.getType()),
+                BuiltInRegistries.ITEM.getKey(held.getItem()),
+                source.getMsgId(),
+                parryable);
+        LOGGER.info("[bcmore]   tag    : not_parryable_item={}, not_parryable_damagetype={}",
+                held.is(NOT_PARRYABLE_ITEM), source.is(NOT_PARRYABLE_DAMAGETYPE));
+        LOGGER.info("[bcmore]   config : notParryableItems={} (match={}), notParryableDamageTypes={} (match={})",
+                bcmoreconfig.NOT_PARRYABLE_ITEMS.get(),
+                bcmoreconfig.matchesItem(held, bcmoreconfig.NOT_PARRYABLE_ITEMS.get()),
+                bcmoreconfig.NOT_PARRYABLE_DAMAGE_TYPES.get(),
+                bcmoreconfig.matchesDamage(source, bcmoreconfig.NOT_PARRYABLE_DAMAGE_TYPES.get()));
+    }
+
+    /** タグ(データパック)と config で「パリィできない」と指定されたダメージ・武器でなければ true */
+    private static boolean isParryable(DamageSource source) {
+        if (source.is(NOT_PARRYABLE_DAMAGETYPE)
+                || bcmoreconfig.matchesDamage(source, bcmoreconfig.NOT_PARRYABLE_DAMAGE_TYPES.get())) return false;
+        if (source.getEntity() instanceof LivingEntity attacker) {
+            ItemStack held = attacker.getMainHandItem();
+            if (held.is(NOT_PARRYABLE_ITEM)
+                    || bcmoreconfig.matchesItem(held, bcmoreconfig.NOT_PARRYABLE_ITEMS.get())) return false;
+        }
+        return true;
     }
 
     // ---- 攻撃制御 ----
@@ -442,14 +499,15 @@ public final class bcmorenetworking {
         return Math.min(max, Math.max(PARRY_DAMAGE_MIN, incoming * ratio));
     }
 
-    /** 剣・ツール(ピッケル/斧/シャベル/クワ)で、石以上の耐久(または金)なら火花が出る */
+    /**
+     * 火花(streak)と金属音が出るか。判定は config だけで決まる。
+     *  1. noSparkItems(初期値: 木製ツール)に入っていれば出ない
+     *  2. sparkItems(初期値: ツール・武器のタグ)に入っていれば出る
+     */
     private static boolean canSpark(ItemStack stack) {
         if (stack.isEmpty()) return false;
-        boolean tool = stack.is(ItemTags.SWORDS) || stack.is(ItemTags.AXES)
-                || stack.is(ItemTags.PICKAXES) || stack.is(ItemTags.SHOVELS) || stack.is(ItemTags.HOES);
-        boolean gold = stack.is(Items.GOLDEN_SWORD) || stack.is(Items.GOLDEN_AXE)
-                || stack.is(Items.GOLDEN_PICKAXE) || stack.is(Items.GOLDEN_SHOVEL) || stack.is(Items.GOLDEN_HOE);
-        return tool && (gold || stack.getMaxDamage() >= SPARK_MIN_DURABILITY);   // 金は耐久が低いが例外で対象
+        if (bcmoreconfig.matchesItem(stack, bcmoreconfig.NO_SPARK_ITEMS.get())) return false;
+        return bcmoreconfig.matchesItem(stack, bcmoreconfig.SPARK_ITEMS.get());
     }
 
     private static void onParrySuccess(ServerPlayer player, Entity attacker, float incoming) {
@@ -457,8 +515,17 @@ public final class bcmorenetworking {
 
         combatstate.startCounter(player.getUUID());
 
-        // メインハンドが空でなければ「武器あり」
-        boolean weapon = !player.getMainHandItem().isEmpty();
+        // 火花が出る武器(石以上の剣・ツール、金)なら金属音。木の剣・素手・その他のアイテムは素手の音
+        boolean weapon = canSpark(player.getMainHandItem());
+        if (bcmoreconfig.DEBUG_PARRY.get()) {
+            ItemStack held = player.getMainHandItem();
+            LOGGER.info("[bcmore] spark check: heldItem={}, canSpark={}, noSparkMatch={}, sparkMatch={}",
+                    BuiltInRegistries.ITEM.getKey(held.getItem()), weapon,
+                    bcmoreconfig.matchesItem(held, bcmoreconfig.NO_SPARK_ITEMS.get()),
+                    bcmoreconfig.matchesItem(held, bcmoreconfig.SPARK_ITEMS.get()));
+            LOGGER.info("[bcmore]   sparkItems={}", bcmoreconfig.SPARK_ITEMS.get());
+            LOGGER.info("[bcmore]   noSparkItems={}", bcmoreconfig.NO_SPARK_ITEMS.get());
+        }
 
         level.playSound(null, player.blockPosition(),
                 (weapon ? bcmoresounds.PARRY_WEAPON : bcmoresounds.PARRY_HAND).get(),
@@ -472,7 +539,7 @@ public final class bcmorenetworking {
                 player.getX() + look.x * 0.8,
                 player.getY(0.7),
                 player.getZ() + look.z * 0.8,
-                40, 0.35);
+                10, 0.35);
 
         // 相手: 反撃ダメージ + ノックバック + 跳ねる
         if (attacker instanceof LivingEntity living) {
